@@ -90,12 +90,40 @@ function readInitialSession() {
   return { auth: saved, notice: "" };
 }
 
+const THEME_KEY = "docextract_theme";
+
+const THEMES = [
+  { id: "aurora", label: "Aurora", swatch: "linear-gradient(135deg, #6366f1, #ec4899, #06b6d4)" },
+  { id: "sunset", label: "Sunset", swatch: "linear-gradient(135deg, #f97316, #ec4899, #8b5cf6)" },
+  { id: "emerald", label: "Emerald", swatch: "linear-gradient(135deg, #0d9488, #10b981, #38bdf8)" },
+  { id: "ocean", label: "Ocean", swatch: "linear-gradient(135deg, #2563eb, #06b6d4, #6366f1)" },
+];
+
+function readInitialTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    return THEMES.some((t) => t.id === saved) ? saved : "aurora";
+  } catch {
+    return "aurora";
+  }
+}
+
 export default function App() {
   const [initial] = useState(readInitialSession);
   const [auth, setAuth] = useState(initial.auth);
   const [notice, setNotice] = useState(initial.notice);
   const [activeView, setActiveView] = useState("extract");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [theme, setTheme] = useState(readInitialTheme);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
 
   const [pName, setPName] = useState(initial.auth?.user?.full_name || "");
   const [pMobile, setPMobile] = useState(initial.auth?.user?.mobile || "");
@@ -362,7 +390,20 @@ export default function App() {
               <span className="page-crumb">{VIEW_TITLES[activeView]}</span>
             </div>
             <div className="user-area">
-              <span className="badge badge-blue">Max 400 PDFs / ZIP</span>
+              <div className="theme-switcher" role="group" aria-label="Color theme">
+                <span className="theme-label">Theme</span>
+                {THEMES.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={`theme-dot${theme === t.id ? " active" : ""}`}
+                    title={`${t.label} theme`}
+                    aria-label={`${t.label} theme`}
+                    style={{ background: t.swatch }}
+                    onClick={() => setTheme(t.id)}
+                  />
+                ))}
+              </div>
             </div>
           </div>
         </header>

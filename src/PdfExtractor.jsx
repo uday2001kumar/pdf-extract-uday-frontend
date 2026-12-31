@@ -1,6 +1,8 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { API_BASE } from "./auth";
+import { analyzeRows } from "./validation";
 
-const API = "http://127.0.0.1:8004/api/pdf";
+const API = `${API_BASE}/pdf`;
 
 const QUICK_FIELDS = [
   "Chassis No",
@@ -18,6 +20,25 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${rem}s`;
+}
+
+function getExportBaseName(fileList) {
+  if (!fileList || !fileList.length) return "details";
+  const zipFile = fileList.find((f) => f.name.toLowerCase().endsWith(".zip"));
+  const chosen = zipFile || (fileList.length === 1 ? fileList[0] : null);
+  if (!chosen) return "details";
+  const stem = chosen.name.replace(/\.[^.]+$/, "").trim();
+  const safe = stem.replace(/[^A-Za-z0-9._ \-()]+/g, "_").replace(/^[ .]+|[ .]+$/g, "");
+  return safe || "details";
 }
 
 function UploadIcon() {
@@ -66,6 +87,15 @@ function DownloadIcon() {
   );
 }
 
+function EditIcon() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+      <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+    </svg>
+  );
+}
+
 function CheckIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
@@ -80,19 +110,49 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
   const [fields, setFields] = useState([]);
   const [name, setName] = useState("");
   const [example, setExample] = useState("");
+  const [editingIndex, setEditingIndex] = useState(null);
   const [result, setResult] = useState(null);
+  const [exportBase, setExportBase] = useState("details");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dragSample, setDragSample] = useState(false);
   const [dragBatch, setDragBatch] = useState(false);
 
+  // Progress bar state for streaming extraction
+  const [progress, setProgress] = useState(null);
+  const abortRef = useRef(null);
+
+  // Inline table editing & filter state
+  const [rowFilter, setRowFilter] = useState("all"); // "all" | "issues" | "duplicates"
+  const [editingCell, setEditingCell] = useState(null); // { row, col }
+  const [cellDraft, setCellDraft] = useState("");
+
   const sampleInputRef = useRef(null);
   const batchInputRef = useRef(null);
+  const fieldNameInputRef = useRef(null);
 
-  function addField(customKey) {
+  function addOrUpdateField(customKey) {
     const key = (typeof customKey === "string" ? customKey : name).trim();
     const val = typeof customKey === "string" ? "" : example.trim();
     if (!key) return;
+
+    if (typeof customKey !== "string" && editingIndex !== null) {
+      const duplicateIdx = fields.findIndex((f, i) => i !== editingIndex && f.name === key);
+      setFields((prev) => {
+        if (duplicateIdx !== -1) {
+          return prev
+            .map((f, i) => (i === duplicateIdx ? { name: key, example: val } : f))
+            .filter((_, i) => i !== editingIndex);
+        }
+        return prev.map((f, i) => (i === editingIndex ? { name: key, example: val } : f));
+      });
+      setEditingIndex(null);
+      setName("");
+      setExample("");
+      setResult(null);
+      return;
+    }
+
     if (!fields.some((f) => f.name === key)) {
       setFields([...fields, { name: key, example: val }]);
     } else if (typeof customKey !== "string") {
@@ -103,6 +163,31 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
       setName("");
       setExample("");
     }
+  }
+
+  function startEditField(index) {
+    const target = fields[index];
+    if (!target) return;
+    setEditingIndex(index);
+    setName(target.name);
+    setExample(target.example || "");
+    setTimeout(() => fieldNameInputRef.current?.focus(), 0);
+  }
+
+  function cancelEditField() {
+    setEditingIndex(null);
+    setName("");
+    setExample("");
+  }
+
+  function removeField(index) {
+    setFields((prev) => prev.filter((_, i) => i !== index));
+    if (editingIndex === index) {
+      cancelEditField();
+    } else if (editingIndex !== null && index < editingIndex) {
+      setEditingIndex(editingIndex - 1);
+    }
+    setResult(null);
   }
 
   function clearSample() {
@@ -151,11 +236,138 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
     return res;
   }
 
-  async function run(task) {
+  function cancelExtraction() {
+    abortRef.current?.abort();
+  }
+
+  async function extract() {
+    setBusy(true);
+    setError("");
+    setResult(null);
+    setRowFilter("all");
+    setEditingCell(null);
+    if (editingIndex !== null) cancelEditField();
+
+    const baseName = getExportBaseName(files);
+    const form = new FormData();
+    if (samplePdf) form.append("sample_pdf", samplePdf);
+    files.forEach((f) => form.append("files", f));
+    form.append("fields", JSON.stringify(fields));
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const startedAt = Date.now();
+
+    setProgress({ done: 0, total: 0, current: "Preparing PDFs…", startedAt, etaSeconds: null, elapsedSeconds: 0 });
+
+    try {
+      const res = await post("extract-stream/", {
+        headers,
+        body: form,
+        signal: controller.signal,
+      });
+
+      if (!res.body) {
+        const data = await res.json();
+        setExportBase(baseName);
+        setResult(data);
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let columns = [];
+      let rows = [];
+      let errors = [];
+      let templateInfo = [];
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const ev = JSON.parse(trimmed);
+
+          if (ev.type === "start") {
+            columns = ev.columns || [];
+            templateInfo = ev.template_info || [];
+            errors = ev.errors || [];
+            setExportBase(baseName);
+            setProgress({
+              done: 0,
+              total: ev.total || 0,
+              current: "Starting extraction…",
+              startedAt,
+              elapsedSeconds: (Date.now() - startedAt) / 1000,
+              etaSeconds: null,
+            });
+          } else if (ev.type === "progress") {
+            if (ev.row) rows.push(ev.row);
+            if (ev.error) errors.push(ev.error);
+            const elapsed = (Date.now() - startedAt) / 1000;
+            const rate = ev.done > 0 ? elapsed / ev.done : 0;
+            const remaining = Math.max(0, (ev.total || 0) - (ev.done || 0));
+            setProgress({
+              done: ev.done,
+              total: ev.total,
+              current: ev.current || "",
+              startedAt,
+              elapsedSeconds: elapsed,
+              etaSeconds: ev.done > 0 ? rate * remaining : null,
+            });
+          } else if (ev.type === "complete") {
+            columns = ev.columns || columns;
+            rows = ev.rows || rows;
+            errors = ev.errors || errors;
+            templateInfo = ev.template_info || templateInfo;
+            setResult({
+              columns,
+              rows,
+              errors,
+              template_info: templateInfo,
+            });
+          }
+        }
+      }
+    } catch (e) {
+      if (e.name === "AbortError") {
+        setError("Extraction cancelled.");
+      } else {
+        setError(e.message);
+      }
+    } finally {
+      abortRef.current = null;
+      setProgress(null);
+      setBusy(false);
+    }
+  }
+
+  async function download(kind) {
+    if (!result) return;
     setBusy(true);
     setError("");
     try {
-      await task();
+      const baseName = exportBase || getExportBaseName(files);
+      const res = await post(`export/${kind}/`, {
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          columns: result.columns,
+          rows: result.rows,
+          filename: baseName,
+        }),
+      });
+      const url = URL.createObjectURL(await res.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${baseName}.${kind}`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -163,30 +375,47 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
     }
   }
 
-  const extract = () =>
-    run(async () => {
-      setResult(null);
-      const form = new FormData();
-      if (samplePdf) form.append("sample_pdf", samplePdf);
-      files.forEach((f) => form.append("files", f));
-      form.append("fields", JSON.stringify(fields));
-      const res = await post("extract/", { headers, body: form });
-      setResult(await res.json());
-    });
+  function beginCellEdit(rIdx, cIdx, currentValue) {
+    if (cIdx === 0) return;
+    setEditingCell({ row: rIdx, col: cIdx });
+    setCellDraft(String(currentValue ?? ""));
+  }
 
-  const download = (kind) =>
-    run(async () => {
-      const res = await post(`export/${kind}/`, {
-        headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ columns: result.columns, rows: result.rows }),
-      });
-      const url = URL.createObjectURL(await res.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `details.${kind}`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+  function saveCellEdit() {
+    if (!editingCell || !result) return;
+    const { row, col } = editingCell;
+    const nextVal = cellDraft.trim();
+    setResult((prev) => {
+      if (!prev) return prev;
+      const nextRows = prev.rows.map((r, ri) =>
+        ri === row ? r.map((v, ci) => (ci === col ? nextVal : v)) : r
+      );
+      return { ...prev, rows: nextRows };
     });
+    setEditingCell(null);
+    setCellDraft("");
+  }
+
+  function cancelCellEdit() {
+    setEditingCell(null);
+    setCellDraft("");
+  }
+
+  const analysis = useMemo(() => {
+    if (!result) return null;
+    return analyzeRows(result.columns, result.rows, result.template_info);
+  }, [result]);
+
+  const visibleRows = useMemo(() => {
+    if (!result || !analysis) return [];
+    return result.rows
+      .map((row, index) => ({ row, index, flags: analysis.rowFlags[index] }))
+      .filter(({ flags }) => {
+        if (rowFilter === "issues") return flags.hasMissing || flags.hasInvalid;
+        if (rowFilter === "duplicates") return flags.hasDuplicate;
+        return true;
+      });
+  }, [result, analysis, rowFilter]);
 
   const learnedItems = (result?.template_info || []).filter(
     (item) => item.pattern || item.layout || item.matched_in_sample === false
@@ -195,6 +424,11 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
   const step1Done = Boolean(samplePdf);
   const step2Done = fields.length > 0;
   const step3Done = files.length > 0;
+
+  const progressPercent =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.done / progress.total) * 100))
+      : 0;
 
   return (
     <main className="workspace">
@@ -295,7 +529,7 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
             <div>
               <h2>Fields to extract</h2>
               <p className="card-sub">
-                Add a key name and optional sample value (e.g. <strong>Chassis No</strong> → <strong>MD9EHSBHJ26873995</strong>).
+                Add a key name and optional sample value (e.g. <strong>Chassis No</strong> → <strong>MD9EHSBHJ26873995</strong>). Click the edit icon on any chip to update it.
               </p>
             </div>
           </div>
@@ -306,8 +540,11 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
 
         <div className="field-form-grid">
           <div className="field">
-            <label htmlFor="field-name-input">Field name (Key)</label>
+            <label htmlFor="field-name-input">
+              {editingIndex !== null ? "Edit field name (Key)" : "Field name (Key)"}
+            </label>
             <input
+              ref={fieldNameInputRef}
               id="field-name-input"
               className="input"
               type="text"
@@ -315,11 +552,16 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
               aria-label="Field name"
               placeholder="e.g. Chassis No"
               onChange={(e) => setName(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addField()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") addOrUpdateField();
+                if (e.key === "Escape" && editingIndex !== null) cancelEditField();
+              }}
             />
           </div>
           <div className="field">
-            <label htmlFor="field-sample-input">Sample value (optional)</label>
+            <label htmlFor="field-sample-input">
+              {editingIndex !== null ? "Edit sample value (optional)" : "Sample value (optional)"}
+            </label>
             <input
               id="field-sample-input"
               className="input"
@@ -328,19 +570,40 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
               aria-label="Sample value"
               placeholder="e.g. MD9EHSBHJ26873995"
               onChange={(e) => setExample(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addField()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") addOrUpdateField();
+                if (e.key === "Escape" && editingIndex !== null) cancelEditField();
+              }}
             />
           </div>
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ height: 42 }}
-            onClick={() => addField()}
-            disabled={!name.trim()}
-          >
-            <PlusIcon />
-            Add field
-          </button>
+          <div className="field-form-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ height: 42 }}
+              onClick={() => addOrUpdateField()}
+              disabled={!name.trim()}
+            >
+              {editingIndex !== null ? (
+                "Update field"
+              ) : (
+                <>
+                  <PlusIcon />
+                  Add field
+                </>
+              )}
+            </button>
+            {editingIndex !== null && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ height: 42 }}
+                onClick={cancelEditField}
+              >
+                Cancel
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="quick-add">
@@ -353,7 +616,7 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
                 type="button"
                 className="quick-chip"
                 disabled={exists}
-                onClick={() => addField(q)}
+                onClick={() => addOrUpdateField(q)}
               >
                 + {q}
               </button>
@@ -363,8 +626,11 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
 
         {fields.length > 0 && (
           <div className="chip-list">
-            {fields.map((f) => (
-              <span key={f.name} className="field-chip">
+            {fields.map((f, idx) => (
+              <span
+                key={`${f.name}-${idx}`}
+                className={`field-chip${editingIndex === idx ? " editing" : ""}`}
+              >
                 <span>{f.name}</span>
                 {f.example && (
                   <>
@@ -372,14 +638,26 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
                     <span className="field-chip-val" title={f.example}>{f.example}</span>
                   </>
                 )}
-                <button
-                  type="button"
-                  className="chip-x"
-                  aria-label={`Remove ${f.name}`}
-                  onClick={() => { setFields(fields.filter((x) => x.name !== f.name)); setResult(null); }}
-                >
-                  ×
-                </button>
+                <span className="chip-actions">
+                  <button
+                    type="button"
+                    className="chip-edit"
+                    title={`Edit ${f.name}`}
+                    aria-label={`Edit ${f.name}`}
+                    onClick={() => startEditField(idx)}
+                  >
+                    <EditIcon />
+                  </button>
+                  <button
+                    type="button"
+                    className="chip-x"
+                    title={`Remove ${f.name}`}
+                    aria-label={`Remove ${f.name}`}
+                    onClick={() => removeField(idx)}
+                  >
+                    ×
+                  </button>
+                </span>
               </span>
             ))}
           </div>
@@ -400,7 +678,6 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
               </p>
             </div>
           </div>
-          <span className="badge badge-blue">Max 400 PDFs / ZIP</span>
         </div>
 
         <input
@@ -431,7 +708,7 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
           <p className="dropzone-title">
             Drop PDFs or a ZIP here, or <span>browse files</span>
           </p>
-          <p className="dropzone-sub">Supports .pdf and .zip • Up to 400 PDFs per ZIP</p>
+          <p className="dropzone-sub">Supports .pdf and .zip files</p>
         </div>
 
         {files.length > 0 && (
@@ -486,6 +763,41 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
           </button>
         </div>
 
+        {progress && (
+          <div className="progress-card" role="status" aria-live="polite">
+            <div className="progress-top">
+              <span className="progress-title">
+                {progress.total > 0
+                  ? `Processed ${progress.done} / ${progress.total} PDFs`
+                  : "Preparing files…"}
+              </span>
+              <span className="progress-stats">
+                {progress.total > 0 ? `${progressPercent}%` : ""}
+              </span>
+            </div>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{ width: `${progress.total > 0 ? progressPercent : 10}%` }}
+              />
+            </div>
+            <div className="progress-foot">
+              <span className="progress-file" title={progress.current}>
+                {progress.current || "Working…"}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span>
+                  Elapsed: {formatDuration(progress.elapsedSeconds)}
+                  {progress.etaSeconds !== null ? ` • ETA: ~${formatDuration(progress.etaSeconds)}` : ""}
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={cancelExtraction}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div className="alert alert-error" role="alert" style={{ marginTop: 14 }}>
             {error}
@@ -494,18 +806,34 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
       </section>
 
       {/* Results */}
-      {result && (
+      {result && analysis && (
         <section className="card">
           <div className="card-head">
             <div>
               <h2>Extracted details</h2>
               <p className="card-sub">
-                Review the extracted table below and export in your preferred format.
+                Click any cell to edit it before downloading. Highlights update live as you fix values.
               </p>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <span className="badge badge-green">{result.rows.length} row{result.rows.length === 1 ? "" : "s"}</span>
-              <span className="badge">{result.columns.length} cols</span>
+              <span className="badge badge-green">
+                {analysis.counts.total} row{analysis.counts.total === 1 ? "" : "s"}
+              </span>
+              {analysis.counts.missingCells > 0 && (
+                <span className="badge badge-warn">
+                  {analysis.counts.missingCells} missing
+                </span>
+              )}
+              {analysis.counts.invalidCells > 0 && (
+                <span className="badge badge-warn">
+                  {analysis.counts.invalidCells} invalid
+                </span>
+              )}
+              {analysis.counts.duplicateCells > 0 && (
+                <span className="badge badge-danger">
+                  {analysis.counts.duplicateCells} duplicate{analysis.counts.duplicateCells === 1 ? "" : "s"}
+                </span>
+              )}
             </div>
           </div>
 
@@ -538,6 +866,39 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
             </div>
           )}
 
+          <div className="filter-bar">
+            <div className="filter-tabs" role="tablist" aria-label="Filter rows">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rowFilter === "all"}
+                className={`filter-tab${rowFilter === "all" ? " active" : ""}`}
+                onClick={() => setRowFilter("all")}
+              >
+                All rows ({analysis.counts.total})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rowFilter === "issues"}
+                className={`filter-tab${rowFilter === "issues" ? " active" : ""}`}
+                onClick={() => setRowFilter("issues")}
+              >
+                Only missing / invalid ({analysis.counts.missingOrInvalidRows})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rowFilter === "duplicates"}
+                className={`filter-tab${rowFilter === "duplicates" ? " active" : ""}`}
+                onClick={() => setRowFilter("duplicates")}
+              >
+                Duplicates ({analysis.counts.duplicateRows})
+              </button>
+            </div>
+            <span className="action-hint">Click any value cell to edit inline</span>
+          </div>
+
           <div className="table-wrap">
             <table className="data-table">
               <thead>
@@ -548,21 +909,87 @@ export default function PdfExtractor({ headers = {}, onUnauthorized }) {
                 </tr>
               </thead>
               <tbody>
-                {result.rows.map((row, r) => (
-                  <tr key={r}>
-                    {row.map((value, i) => (
-                      <td key={i}>
-                        {value ? value : <span className="cell-empty">—</span>}
-                      </td>
-                    ))}
+                {visibleRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={result.columns.length}
+                      style={{ textAlign: "center", padding: "24px", color: "#64748b" }}
+                    >
+                      No rows match this filter.
+                    </td>
                   </tr>
-                ))}
+                ) : (
+                  visibleRows.map(({ row, index: rIdx }) => (
+                    <tr key={rIdx}>
+                      {row.map((value, cIdx) => {
+                        const isEditing =
+                          editingCell?.row === rIdx && editingCell?.col === cIdx;
+                        const issues = analysis.cellIssues[`${rIdx}:${cIdx}`] || [];
+                        const hasDup = issues.some((i) => i.kind === "duplicate");
+                        const hasInvalid = issues.some((i) => i.kind === "invalid");
+                        const hasMissing = issues.some((i) => i.kind === "missing");
+
+                        const cellClass = [
+                          cIdx > 0 ? "cell-editable" : "",
+                          hasDup
+                            ? "cell-duplicate"
+                            : hasInvalid
+                              ? "cell-invalid"
+                              : hasMissing
+                                ? "cell-missing"
+                                : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ");
+
+                        const tooltip = issues.map((i) => i.message).join(" • ") || (cIdx > 0 ? "Click to edit" : "");
+
+                        return (
+                          <td
+                            key={cIdx}
+                            className={cellClass}
+                            title={tooltip}
+                            onClick={() => {
+                              if (!isEditing && cIdx > 0) beginCellEdit(rIdx, cIdx, value);
+                            }}
+                          >
+                            {isEditing ? (
+                              <input
+                                className="cell-input"
+                                type="text"
+                                autoFocus
+                                value={cellDraft}
+                                onChange={(e) => setCellDraft(e.target.value)}
+                                onBlur={saveCellEdit}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") saveCellEdit();
+                                  if (e.key === "Escape") cancelCellEdit();
+                                }}
+                              />
+                            ) : (
+                              <span className="cell-inner">
+                                <span>{value ? value : <span className="cell-empty">—</span>}</span>
+                                {hasDup && <span className="cell-tag cell-tag-dup">Dup</span>}
+                                {!hasDup && hasInvalid && (
+                                  <span className="cell-tag cell-tag-invalid">Check</span>
+                                )}
+                              </span>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
 
           <div className="export-bar">
-            <span className="action-hint">Download your extracted data:</span>
+            <span className="action-hint">
+              Download as <strong>{exportBase}.pdf</strong> / <strong>.csv</strong> / <strong>.xlsx</strong>
+              {rowFilter !== "all" ? ` (exports all ${analysis.counts.total} rows)` : ""}
+            </span>
             <div className="export-group">
               <button type="button" className="btn btn-pdf btn-sm" disabled={busy} onClick={() => download("pdf")}>
                 <DownloadIcon />

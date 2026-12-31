@@ -1,4 +1,4 @@
-export const API_BASE = "http://127.0.0.1:8004/api";
+export const API_BASE = `http://${window.location.hostname}:8004/api`;
 export const AUTH_STORAGE_KEY = "pdf_extract_auth";
 
 export function loadAuth() {
